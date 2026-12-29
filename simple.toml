@@ -1,0 +1,6 @@
+[package]
+name = "simple-game-gale-gantry"
+version = "0.1.0"
+
+[entry]
+main = "src/main.spl"

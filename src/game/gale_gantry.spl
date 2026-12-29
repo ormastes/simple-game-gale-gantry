@@ -1,0 +1,188 @@
+# Gale Gantry (G4): the controller of a third-person 3D obstacle course.
+#
+# - Teach deck, cargo deck with the checkpoint, bridge or spire, finish deck.
+# - The finish counts only after the checkpoint.
+# - Retry, pause, results and restart; a software-rendered 3D picture.
+#
+# cargo_x and the route choice are state only: the decks in the level stand still.
+
+use std.game.{
+    ActionFrame, MovementFeelConfig, PlatformerFeelState,
+    ProgressionGraph, GameWebShellBridge, GameUiCommand,
+    AudioBusKind, AudioBusMixer,
+    Player, Checkpoint, Goal
+}
+use std.game3d.{Game3D}
+use std.common.ui.viewport_slot.{ViewportRect}
+use game.title_session.{TitleRun, TitleInput, TitleHost, title_menu_step, title_header}
+
+fn _record_checkpoint(player: Player, mark: Checkpoint):
+    val _ = player.checkpoints.activate(mark)
+
+fn _finish_course(player: Player, goal: Goal):
+    player.finish(goal)
+
+class ScaffoldMasteryGame:
+    host: Game3D
+    feel: PlatformerFeelState
+    graph: ProgressionGraph
+    shell: GameWebShellBridge
+    audio: AudioBusMixer
+    cargo_x: f64
+    cargo_dir: f64
+    mastery_selected: bool
+    checkpoint_reached: bool
+    completed: bool
+    finishes: i64
+    restarts: i64
+    prev_frame: ActionFrame
+
+    static fn open(manifest_path: text, assist_mode: bool) -> Result<ScaffoldMasteryGame, text>:
+        match Game3D.open(manifest_path):
+            case Err(e):
+                return Err(e.message)
+            case Ok(host):
+                host.on_checkpoint(_record_checkpoint)
+                host.on_goal(_finish_course)
+                val cfg = if assist_mode: MovementFeelConfig.assist() else: MovementFeelConfig.standard()
+                var g = ProgressionGraph.new(1)
+                g.add_room("teach_deck", 0, 1, 1)
+                g.add_room("practice_cargo", 0, 1, 1)
+                g.add_room("forgiving_bridge", 0, 1, 1)
+                g.add_room("mastery_spire", 1, 2, 2)
+                g.add_room("finish_deck", 0, 1, 1)
+                g.add_gate("teach_to_practice", "teach_deck", "practice_cargo", true, "")
+                g.add_gate("to_forgiving", "practice_cargo", "forgiving_bridge", true, "")
+                g.add_gate("to_mastery", "practice_cargo", "mastery_spire", true, "")
+                g.add_gate("forgiving_to_finish", "forgiving_bridge", "finish_deck", true, "")
+                g.add_gate("mastery_to_finish", "mastery_spire", "finish_deck", true, "")
+
+                var shell = GameWebShellBridge.new("win-g4", "sky_steps_scaffold", "Gale Gantry")
+                val _ = shell.bind_viewport("primary", ViewportRect.create(0.0, 40.0, 1280.0, 680.0, 1.0))
+                val _ = shell.dispatch_command(GameUiCommand.StartGame("sky_steps_scaffold"))
+                val _ = shell.dispatch_command(GameUiCommand.SelectAssist(assist_mode))
+
+                Ok(ScaffoldMasteryGame(
+                    host: host,
+                    feel: PlatformerFeelState.create(cfg),
+                    graph: g,
+                    shell: shell,
+                    audio: AudioBusMixer.new(),
+                    cargo_x: 0.0,
+                    cargo_dir: 1.0,
+                    mastery_selected: false,
+                    checkpoint_reached: false,
+                    completed: false,
+                    finishes: 0,
+                    restarts: 0,
+                    prev_frame: ActionFrame.neutral()
+                ))
+
+    me select_route(mastery: bool):
+        self.mastery_selected = mastery
+
+    me step(frame: ActionFrame) -> bool:
+        if self.shell.consumes_gameplay_input():
+            return false
+        val _ = self.feel.tick_step(self.host.motor.grounded, frame.move_x, frame.jump_pressed)
+        self.host.step_action_frame(frame)
+        self.cargo_x = self.cargo_x + self.cargo_dir * 0.04
+        if self.cargo_x >= 2.0:
+            self.cargo_x = 2.0
+            self.cargo_dir = -1.0
+        elif self.cargo_x <= -2.0:
+            self.cargo_x = -2.0
+            self.cargo_dir = 1.0
+        if self.host.active_checkpoint_id != "" and not self.checkpoint_reached:
+            self.checkpoint_reached = true
+            val _ = self.audio.emit_committed_cue("cue:checkpoint", AudioBusKind.Effects, false, 0.0, 1.0, "Practice checkpoint reached", self.host.tick)
+        if self.host.finished:
+            self.completed = true
+        true
+
+    me warm_retry():
+        self.host.warm_restart()
+        self.feel.warm_retry()
+        self.cargo_x = 0.0
+        self.cargo_dir = 1.0
+        self.checkpoint_reached = false
+        self.completed = false
+
+    # Restart from the menu.
+    me restart():
+        self.warm_retry()
+        self.restarts = self.restarts + 1
+        val _ = self.shell.dispatch_command(GameUiCommand.StartGame("sky_steps_scaffold"))
+
+    # One frame of a whole session: play, pause, results and the menus behind them.
+    me session_frame(frame: ActionFrame):
+        if self.shell.consumes_gameplay_input():
+            if title_menu_step(self.shell, frame, self.prev_frame):
+                self.restart()
+        elif frame.pause_pressed:
+            val _ = self.shell.dispatch_command(GameUiCommand.Pause)
+        else:
+            val _ = self.step(frame)
+            if self.completed:
+                self.finishes = self.finishes + 1
+                self.shell.set_results("Finish deck reached")
+        self.prev_frame = frame
+
+    fn present(mut out: TitleHost):
+        match out.live:
+            case Some(live):
+                val fb = self.render_perspective_frame(80, 60)
+                val _ = live.present_game3d_frame(title_header(self.host.manifest.title, self.shell), fb, 80, 60, self.host.score, self.host.tick, "")
+            case None:
+                pass_do_nothing
+
+    fn camera_distance() -> f64:
+        self.host.camera.current_distance
+
+    fn render_perspective_frame(width: i64, height: i64) -> [i64]:
+        self.host.render_software_frame(width, height, false)
+
+    fn state_hash() -> text:
+        val cx = (self.cargo_x * 100.0) as i64
+        val ms = if self.mastery_selected: "1" else: "0"
+        self.host.world_state_hash() + ";cx=" + cx.to_text() + ";m=" + ms
+
+    fn is_complete() -> bool:
+        self.completed
+
+    me close():
+        self.host.close()
+
+# The game's entry point. src/main.spl passes TitleInput.Player, the specs pass
+# controller frames or a scripted window.
+fn run_gale_gantry(manifest_path: text, input: TitleInput) -> Result<TitleRun, text>:
+    match ScaffoldMasteryGame.open(manifest_path, false):
+        case Err(e):
+            Err(e)
+        case Ok(game):
+            val opened = TitleHost.open("win-g4", game.host.manifest, input)
+            if opened.is_err():
+                game.close()
+                return Err(opened.unwrap_err())
+            var out = opened.unwrap()
+            while not (out.is_done() or game.shell.view_model.quit_requested):
+                var due = out.ticks_due(game.host.fixed_dt_sec)
+                while due > 0 and not game.shell.view_model.quit_requested:
+                    game.session_frame(out.next_input())
+                    due = due - 1
+                game.present(out)
+                out.end_frame(game.host.fixed_dt_sec)
+            val run = TitleRun(
+                game_id: game.shell.view_model.game_id,
+                frames: out.frames,
+                finishes: game.finishes,
+                restarts: game.restarts,
+                quit: game.shell.view_model.quit_requested
+            )
+            val ended = out.close()
+            game.close()
+            match ended:
+                case Err(e): Err(e)
+                case Ok(_): Ok(run)
+
+export ScaffoldMasteryGame, run_gale_gantry

@@ -89,7 +89,8 @@ jobs:
           }
 
           build src/main.spl build/gale-gantry
-          SIMPLE_GAME_HEADLESS=1 SIMPLE_GAME_MAX_FRAMES=120 timeout 300 ./build/gale-gantry | tee build/run.out
+          SIMPLE_GAME_HEADLESS=1 SIMPLE_GAME_MAX_FRAMES=120 timeout 300 ./build/gale-gantry > build/run.out || { cat build/run.out; exit 1; }
+          cat build/run.out
           grep -qx 'title=sky_steps_scaffold frames=120 finishes=0 restarts=0 quit=false' build/run.out
 
           # One wrong expectation in the playthrough must fail and name its line.
